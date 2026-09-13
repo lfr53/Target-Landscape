@@ -103,22 +103,27 @@ Licensing — what has been transacted and what has not, no score on either:
 
 ![Deals on file, and where each programme stands](docs/images/licensing.png)
 
-**Investor / Scientist** switches which figures lead and which view opens
-first. Nothing is hidden either way — both stay one click apart.
+**Investor / Scientist reorders the page — it never hides anything.** In
+Investor mode the six-question read leads and the mechanism and pathway view
+is one tab away; in Scientist mode the mechanism leads and the six-question
+read is one tab away. Every figure is reachable from both — the toggle
+changes what comes first, not what exists.
 
-**Search finds targets by the names people use.** Nobody types `TNFRSF13C` —
-they type BAFF-R. Nobody types `ERBB2` — they type HER2. Instant, offline,
-alias-aware.
+**Search finds a target under whatever name you actually use for it, not
+just its official symbol.** Type BAFF-R and it resolves to `TNFRSF13C`; type
+HER2 and it resolves to `ERBB2` — any alias in the index works the same way,
+not only the two shown here. Instant and offline, because the alias list
+ships in the repo rather than living behind a search API.
 
 ```bash
 python scripts/seed_target_index.py     # ~200 hand-checked drug targets, ships in the repo
 python scripts/build_target_index.py    # expands it to every approved human gene (HGNC)
 ```
 
-**Two tiers, and the page says which one you're reading.** Curated targets
-are precomputed and committed: instant, and cannot fail, because serving one
-touches no external API. Anything else is built live from the same public
-sources — 20 to 40 seconds, staged rather than a spinner, then cached.
+**Two tiers, and the page always says which one you're reading.** Curated
+targets are precomputed and committed: instant, and cannot fail, because
+serving one touches no external API. Anything else is built live from the
+same public sources — usually 20 to 40 seconds — and cached once built.
 
 ```bash
 python scripts/precompute.py --set calibration/targets.txt   # seed the curated tier
@@ -127,130 +132,174 @@ python scripts/recompute_curated.py                          # re-run current ru
 
 ### Deploying
 
-The published site is static, because the site already is: every curated
-target is precomputed and committed, and a server is only needed to build
-something outside that set.
+Two deployments run from this repository, and they are genuinely different,
+not two hosts for the same file.
+
+**Static — GitHub Pages.** Every curated target is precomputed and
+committed, so serving the page touches no server and no external API:
+`make_static_demo.py --out-dir site` writes a shell `index.html` plus one
+JSON file per curated target, and `.github/workflows/pages.yml` rebuilds
+that from a clean checkout on every push, so what is online is what the
+repository can rebuild. Looking up a target outside the curated set opens
+onto a page that says so, rather than a search it can't honour.
+
+**Live — Vercel.** The same FastAPI app (`web/app.py`) runs as a Python
+serverless function (`api/index.py`, configured in `vercel.json`), so any of
+the roughly 28,000 indexed human genes can be looked up, not only the
+curated set. A lookup outside the curated tier triggers a live build against
+Open Targets, ChEMBL and ClinicalTrials.gov — 20 to 40 seconds, run inside
+the one request rather than polled as a background job, since a serverless
+function does not keep a process running between requests the way a normal
+server does.
 
 ```bash
-python scripts/make_static_demo.py --out-dir site      # a shell plus one file per target — what the published site runs
+python scripts/make_static_demo.py --out-dir site      # a shell plus one file per target — what GitHub Pages runs
 python scripts/make_static_demo.py --out out/demo.html # one self-contained file, for sending to someone
 ```
 
-`.github/workflows/pages.yml` rebuilds the first of those from a clean
-checkout on every push and publishes it to GitHub Pages, so what is online is
-what the repository can rebuild. Live lookup is the one thing the published
-copy cannot do, and it says so rather than offering a search it can't honour.
-
 ---
 
-## Why this is not a search tool
+## How the analysis is built
 
-Listing the drugs against a target is solved — Open Targets does it free,
-Cortellis and Evaluate do it commercially. Listing is not the work. The work
-is the judgements underneath a landscape, and each one exists because the
-naive version of it produces a confidently wrong answer.
+Two halves: getting a defensible record out of five public APIs, and deciding
+what may be said about it.
 
-**1. A drug counts only if its own record names this target — not because
-the target's name appears somewhere nearby.**
-Search a registry for a protein's *full name* and it fails silently: MAP3K14's
-full name returned 228 assets and 13 "approved drugs," among them
-hydrochlorothiazide, a blood-pressure pill with no relation to the kinase —
-the words had simply co-occurred in the same record. A target list built this
-way looks complete and is mostly noise. So matching runs on identifiers, never
-on protein names; a trial counts only when its own record names both the drug
-and the target; and population context ("HER2-positive" in a *condition*
-field) is scored separately from the *intervention* field, so a nearby phrase
-can't poison an unrelated one. The same layer folds salt forms of the same
-drug, catches ChEMBL synonym collisions that would otherwise merge two
-distinct molecules, and drops rows that were never drugs — diagnostic assays,
-biomarker cohorts, category labels like "PD-1/PD-L1 inhibitor" (a protocol
-letting the investigator pick any drug in the class, not a molecule).
+### What is fetched, and what is discarded
 
-**2. Competition is measured by what a drug does to the target, not how many
-drugs exist.**
-Five antibodies against a receptor are one competitive situation if all five
-block the same ligand, and a different one entirely if two of them instead
-kill the cell that carries the receptor — same target, same modality,
-opposite strategy. Counting "five antibodies" hides that. The classifier
-reads WHO INN stems (`-mab`, `-cept`, `-leucel`, `-siran`) alongside ChEMBL's
-`action_type` and free-text mechanism descriptions, which is what lets it
-place assets with no clean database record at all — usually where the cell
-therapies and non-Western programmes sit. Where a record states what the drug
-does but not what kind of molecule it is, the label says exactly that
-(*inhibition, modality unresolved*) instead of discarding the half that is
-known.
+**Target identity and biology.** Open Targets resolves the symbol to an
+Ensembl gene ID, and every other source is joined on that ID rather than on a
+name. UniProt supplies the function brief, because its FUNCTION comments are
+written by curators reading the primary literature and carry their own
+evidence citations rather than being text-mined. Nothing in the pipeline is
+ever matched on a protein's descriptive name.
 
-**3. Why a trial stopped is not the same fact as whether it stopped.**
-A funding round falls through, a merger reshuffles a portfolio, a supply line
-fails, a site closes for COVID — none of that is evidence the biology
-doesn't work, and a raw termination count treats it as if it were, which
-punishes a target whose sponsor went bankrupt exactly as hard as one that
-failed in the clinic. So `whyStopped` — the sponsor's own one-line account,
-almost never used because it sits as unstructured text behind a paginated
-API — is read and classified into five causes (efficacy/safety/PK, business,
-operational, manufacturing, unstated), with the verbatim notice kept
-alongside so the reader can check the call.
+**Drug programmes.** Open Targets' known-drugs list, merged with ChEMBL
+queried directly for the three fields Open Targets flattens away —
+`action_type`, `molecule_type` and `withdrawn_flag`. Identity is the ChEMBL ID
+where both sources have one, otherwise a normalised key built from every known
+synonym; phase is the maximum across sources, because ChEMBL's `max_phase`
+lags a Phase 3 already registered on ClinicalTrials.gov. The same layer folds
+salt forms of one drug, catches ChEMBL synonym collisions that would otherwise
+merge two distinct molecules, and drops rows that were never drugs —
+diagnostic assays, biomarker cohorts, comparator arms ("investigator's
+choice"), and class labels like "PD-1/PD-L1 inhibitor", which is a protocol
+letting the investigator pick any drug in the class, not a molecule.
 
-BAFF-R is the case that justified building this at all. Novartis stopped a
-Phase 2b saying the study *"did not meet the target criteria for progression
-despite demonstrating efficacy versus placebo… No new safety signals were
-identified."* A keyword scan reads "safety" and files it as a toxicity
-failure — the opposite of what happened. This tool masks negated clauses,
-classifies the stop as a portfolio decision, and shows that it *also* matched
-efficacy, so a reader can overrule the call instead of inheriting it.
+**Trials.** ClinicalTrials.gov v2, in two passes: the trials Open Targets has
+already linked to a drug, plus a free-text sweep over the symbol, its real
+aliases and every known drug name. The sweep is where the programmes no drug
+database has caught up with live — academic INDs, Chinese and Japanese
+sponsors, cell therapies — and on many targets that is a third of the real
+landscape.
 
-**4. Crowding is weighted by how far a competitor has actually got, and the
-weights are on the page.**
-One Phase 3 competitor is worth more than four Phase 1s to how contested a
-target is — a flat asset count says they're worth the same. Programmes whose
-every linked trial has stopped are reported as dormant rather than folded
-into the live count, so a target isn't read as crowded because of five
-abandoned attempts nobody is still running. The weights and the band
-thresholds that turn a score into "Contested" or "Open" are printed on the
-page, because a number nobody can recompute from what's shown isn't an
-analysis, it's an opinion with decimals.
+It is also where the whole thing nearly broke. Searching a protein's *full
+descriptive name* against a registry whose intervention search is stemmed
+returned, for MAP3K14, 228 assets and 13 "approved drugs" — the first of them
+hydrochlorothiazide, out of a study called "Salt Loading and Thiazide
+Intervention Study", because a phrase that long matches almost anything. Two
+rules came out of that, and the second is the one that matters. Only symbols,
+real aliases and known drug names are sent to the registry. And whatever comes
+back earns its place only if the trial's *own* text names the target or one of
+its drugs — matched on word boundaries across title, interventions and the
+sponsor's brief summary, with words that appear in half the proteins in the
+genome ("protein", "receptor", "kinase") excluded from counting as a match.
+Population context in a *condition* field ("HER2-positive") is scored
+separately from the *intervention* field, so a phrase cannot poison a
+neighbouring one. A trial that names nothing is dropped: a missing trial makes
+the picture thin, an invented one makes it wrong.
 
-**5. Licensing is reported as two lists, not compressed into a score.**
-The reason isn't caution — it's that "how available is this target" is
-actually two different questions with two different answers, and a single
-score papers over which one it's giving. An investor sizing a competitive
-field wants deal comparables: what has this kind of asset gone for, at what
-stage. A BD analyst wants a target list: which specific programmes have never
-been picked up, because those are the ones you can actually call someone
-about. Averaging those into one number serves neither question and answers a
-third one nobody asked. An earlier version tried anyway — a hand-weighted
-"availability score" and a median deal size — and both are gone: the weights
-had never been checked against a single real negotiation, and a median over
-a handful of hand-typed rows is a sample size a reader should reject before
-trusting the number. What replaced them: **deals already done**, each row
-entered from the parties' own press release or filing, with that
-announcement linked, upfront and total value kept as stated (no average
-computed over them); and **every programme on the target** — holder, stage
-reached, most recent or next readout, and whether it appears in the deals
-list. A programme absent from that list is the one worth a call, and the
-page says so instead of scoring it. The deal rows themselves are hand-entered
-because no redistributable database of deal terms exists at any price —
-subscription platforms cover this, but their licences forbid republishing
-it — so a blank deals section here means nobody has typed one in yet, not
-that the target has never been licensed.
+**Termination notices.** `whyStopped`, from those same records — the sponsor's
+own one-line account of why a trial stopped. It is the highest-value free
+field in competitive intelligence and almost nothing uses it, because it is
+unstructured text behind a paginated API.
 
-**6. "Untried" requires positive evidence, not the absence of a listing.**
-A disease qualifies only when its Open Targets association clears a
-threshold *and* carries independent genetic support *and* has nothing past
-preclinical — any one of the three missing, and it's dropped rather than
-counted as whitespace. Matching disease names by substring fails constantly
-("Sjogren syndrome" vs "Sjogren's Disease" share no substring), so names are
-compared by stemmed token overlap instead, and even then the section is
-labelled a screen to check by hand, not a discovery — the goal is narrowing
-what a person looks at next, not replacing the look.
+**Deals.** Entered by hand, one CSV per target, every row requiring a source
+URL to the parties' own announcement. No free, redistributable database of
+deal terms exists at any price — the subscription platforms cover this and
+their licences forbid republishing it. Two further layers are hand-maintained
+on the same terms: programmes the registries name only by a code, and where a
+target sits on its pathway, cited to UniProt.
+
+**Literature.** Europe PMC, in two queries: the most-cited reviews, and recent
+mechanism work. Ranked by citation count rather than date, because the
+most-cited review on a target is close to the field's own consensus summary
+and the newest one is not.
+
+### How a finding is worded
+
+The rules above decide what is in the table. These decide what the page is
+allowed to say about it.
+
+**A partial fact is stated as partial.** Where a record says what a drug does
+but not what kind of molecule it is, the label reads *inhibition — modality
+unresolved*, rather than discarding the half that is known or guessing the
+half that is not. Modality itself is read from WHO INN stems first (`-mab`,
+`-cept`, `-leucel`, `-siran`) — deterministic, and the only signal that works
+on an asset with no database record at all — and from mechanism text second.
+
+**Absence is stated. No data is not.** If a target has trials and none of them
+stopped, the read says so: *None stopped · 22 trials on record*. If there is no
+trial at all, that line is not shown, because there is nothing for it to be a
+statement about. The same distinction holds throughout: a missing `whyStopped`
+is reported as *unstated*, never as zero, and the share of stopped trials that
+gave any reason is printed beside the classification.
+
+**Every classification shows the words it matched, so it can be overruled.**
+Terminations are classified from the sponsor's own text into five causes
+(efficacy/safety/PK, business, operational, manufacturing, unstated), with the
+verbatim notice kept beside the call. The hard part is negation, and the
+discriminator is grammatical rather than lexical: a negated *noun* ("no new
+safety signals were identified") is a reassurance and is masked out, while a
+negated *achievement verb* ("did not meet the target criteria for
+progression") is the failure statement itself and is read before masking.
+Novartis's BAFF-R Phase 2b notice contains both sentences. A keyword scan sees
+"safety" and files it as a toxicity failure — the opposite of what happened.
+This reads it as a portfolio decision and shows that it also matched efficacy,
+so the reader can take the call apart instead of inheriting it.
+
+**A word that came out of a threshold is printed with its threshold.**
+"Contested" is a band over a phase-weighted score, not a count: one Phase 3
+competitor outweighs four Phase 1s, and programmes whose every trial has
+stopped are reported as dormant rather than folded into the live count, so a
+target is not read as crowded on the strength of five abandoned attempts. The
+weights and the band edges are on the page, because a number nobody can
+recompute from what is shown is an opinion with decimals.
+
+**A number is shown with the set it is over.** "6 of 16 running trials are
+controlled efficacy studies", not "6 controlled trials". Across modules,
+`consistency.py` asserts the relations that have to hold between figures
+derived separately — an approved-drug count from one module against an asset
+table from another — so a drift is caught on the next refresh rather than by a
+reader noticing that two numbers disagree.
+
+**Where a claim needs three things, two is not enough.** A disease is called
+untried only when its association clears a threshold *and* carries independent
+genetic support *and* has nothing past preclinical; any one of the three
+missing and it is dropped rather than counted as whitespace. Disease names are
+compared by stemmed token overlap, because substring matching fails on the
+normal case ("Sjogren syndrome" and "Sjogren's Disease" share no substring).
+Even then the section is labelled a screen to check by hand, not a discovery.
+
+**Nothing is compressed into a score where the score would be false
+precision.** Licensing is two lists — deals done, each with its announcement
+linked, and every programme with its holder, stage and readout — because "how
+available is this target" is two questions with two different answers. An
+earlier version had an availability score and a median deal value. Both are
+gone: the weights behind the score had never been checked against a real
+negotiation, and a median over a handful of hand-typed rows is a sample size a
+reader should reject on sight.
+
+**No verdict sentence is generated.** There was a function here that wrote one
+line summarising what the six answers added up to. It was deleted rather than
+left unused, because a verdict generator sitting in a codebase is one refactor
+away from being called again.
 
 **No model runs any of this.** Every figure above is a rule over a public
 record — reproducible offline, and traceable line by line to the record that
-produced it. The one place a model would genuinely help is reading free text
-at scale (classifying more `whyStopped` notices, say), and the right shape
-for that is kept offline too: the model drafts candidates, a person confirms
-them, and the result is committed as a sourced CSV like everything else in
-the hand-maintained layers. The pipeline that actually runs never depends on
+produced it. The one place a model would genuinely help is reading free text at
+scale, and the shape for that is kept offline too: the model drafts candidates,
+a person confirms them, and the result is committed as a sourced CSV like the
+other hand-maintained layers. The pipeline that actually runs never depends on
 one.
 
 ---
